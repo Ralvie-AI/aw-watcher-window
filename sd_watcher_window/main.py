@@ -6,6 +6,7 @@ import sys
 from datetime import datetime, timezone
 from time import sleep
 from urllib.parse import urlparse
+import threading
 
 from sd_client import ActivityWatchClient
 from sd_core.log import setup_logging
@@ -16,6 +17,8 @@ from .config import parse_args
 from .exceptions import FatalError
 from .lib import get_current_window
 from .macos_permissions import background_ensure_permissions
+
+from sd_main.sd_desktop.process_supervisor import stop_all_children_if_parent_killed
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +92,8 @@ def main():
             binpath = os.path.join(
                 os.path.dirname(os.path.realpath(__file__)), "sd-watcher-window-macos"
             )
+
+            threading.Thread(target=stop_all_children_if_parent_killed, daemon=True).start()
 
             try:
                 p = subprocess.Popen(
