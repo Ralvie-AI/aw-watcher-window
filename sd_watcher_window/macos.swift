@@ -167,7 +167,7 @@ func start() {
     let _ = Task {
       while !Task.isCancelled {
         getParentProcess()
-        try? await Task.sleep(for: .seconds(2))
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
       }
     }
 
