@@ -1,6 +1,7 @@
 import Cocoa
 import CoreGraphics
 import ScriptingBridge
+import Darwin
 
 @objc protocol ChromeTab {
   @objc optional var URL: String { get }
@@ -124,6 +125,7 @@ var baseurl = "http://localhost:7600"
 var clientHostname = ProcessInfo.processInfo.hostName
 var clientName = "sd-watcher-window"
 var bucketName = "\(clientName)_\(clientHostname)"
+var parent_pid = "0"
 
 let main = MainThing()
 var oldHeartbeat: Heartbeat?
@@ -143,8 +145,8 @@ RunLoop.main.run()
 
 func start() {
   let arguments = CommandLine.arguments
-  if arguments.count != 5 {
-    print("Usage: sd-watcher-window <url> <bucket> <hostname> <client>")
+  if arguments.count != 6 {
+    print("Usage: sd-watcher-window <url> <bucket> <hostname> <client> <sd-watcher-window pid>")
     exit(1)
   }
 
@@ -152,6 +154,7 @@ func start() {
   bucketName = arguments[2]
   clientHostname = arguments[3]
   clientName = arguments[4]
+  parent_pid = arguments[5]
 
   guard checkAccess() else {
     DispatchQueue.main.asyncAfter(deadline: .now() + 10) { start() }
@@ -159,6 +162,15 @@ func start() {
   }
 
   Task {
+
+    // loop for check is parent process
+    let _ = Task {
+      while !Task.isCancelled {
+        getParentProcess()
+        try? await Task.sleep(for: .seconds(2))
+      }
+    }
+
     // waiting Server build Bucket 
     await createBucket()
 
@@ -179,25 +191,6 @@ func start() {
     main.focusedAppChanged()
   }
 }
-
-// TODO might be better to have the python wrapper create this before launching the swift application
-// func createBucket() {
-//   let payload = try! encoder.encode(
-//     Bucket(client: clientName, type: "currentwindow", hostname: clientHostname))
-
-//   let url = URL(string: "\(baseurl)/api/0/buckets/\(bucketName)")!
-//   Task {
-//     var urlRequest = URLRequest(url: url)
-//     urlRequest.httpMethod = "POST"
-//     urlRequest.addValue("application/json", forHTTPHeaderField: "Content-Type")
-//     let (_, response) = try await URLSession.shared.upload(for: urlRequest, from: payload)
-//     guard (200...299).contains((response as! HTTPURLResponse).statusCode) else {
-//       log("Failed to create bucket")
-//       return
-//     }
-//   }
-// }
-
 
 func createBucket() async {
   let payload = try! encoder.encode(
@@ -469,14 +462,6 @@ class MainThing {
   }
 }
 
-// TODO I believe this is handled by the python wrapper so it isn't needed here
-// func checkAccess() -> Bool {
-//   let checkOptPrompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as NSString
-//   let options = [checkOptPrompt: true]
-//   let accessEnabled = AXIsProcessTrustedWithOptions(options as CFDictionary?)
-//   return accessEnabled
-// }
-
 //Show accessibility permission prompt only once when start app
 var alreadyPrompted = false
  
@@ -493,61 +478,71 @@ func checkAccess() -> Bool {
   return AXIsProcessTrustedWithOptions(options as CFDictionary?)
 }
 
-// //Show screen recording permission prompt only once when start app
-// var alreadyPromptedScreenRecording = false
-// func checkScreenRecordingAccess() -> Bool {
+// check is parent process running
+var is_parent_running = false
 
-//     if CGPreflightScreenCaptureAccess() {
-//         return true
-//     }
+func getParentProcess() {
 
-//     // prevent repeated popup/settings open
-//     if alreadyPromptedScreenRecording {
-//         return false
-//     }
+    is_parent_running = false
 
-//     alreadyPromptedScreenRecording = true
+    // Requesting the pid of 0 from systcl will return all pids
+    var mib = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+    var bufferSize = 0
 
-//     let granted = CGRequestScreenCaptureAccess()
+    // To find the needed buffer size you call sysctl with a nil results pointer.
+    // This sets the size of the buffer needed in the bufferSize pointer.
+    if sysctl(&mib, UInt32(mib.count), nil, &bufferSize, nil, 0) < 0 {
+        perror(&errno)
+        return
+    }
 
-//     if granted {
-//         return true
-//     }
+    // Determine how many kinfo_proc struts will be returned.
+    // Using stride rather than size will take alligment into account.
+    let entryCount = bufferSize / MemoryLayout<kinfo_proc>.stride
 
-//     log("Screen Recording permission denied")
+    // Create our buffer to be filled with the list of processes and allocate it.
+    // Use defer to make sure it's deallocated when the scope ends.
+    var procList: UnsafeMutablePointer<kinfo_proc>?
+    procList = UnsafeMutablePointer<kinfo_proc>.allocate(capacity: entryCount)
+    defer { procList?.deallocate() }
 
-//     if let url = URL(
-//         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-//     ) {
-//         NSWorkspace.shared.open(url)
-//     }
+    // Now we actually perform our query to get all the processes.
+    if sysctl(&mib, UInt32(mib.count), procList, &bufferSize, nil, 0) < 0 {
+        perror(&errno)
+        return
+    }
 
-//     DispatchQueue.main.async {
-//         let alert = NSAlert()
+    // Simply step through the returned bytes and lookup the data you want.
+    // If the pid is 0 that means it's invalid and should be ignored.
+    for index in 0..<entryCount {
 
-//         alert.messageText = "Screen Recording Permission Required"
+        guard let pid = procList?[index].kp_proc.p_pid, 
+              pid != 0 else {
+                continue
+        }
 
-//         alert.informativeText = """
-//         Please enable Screen Recording permission for this app.
+        // get process state
+        let process_state = Int(procList?[index].kp_proc.p_stat ?? 0)
 
-//         System Settings → Privacy & Security
-//         → Screen & System Audio Recording
-//         """
+        // 1. check parent process pid
+        guard String(pid) == parent_pid else {
+            continue
+        }
 
-//         alert.addButton(withTitle: "Open Settings")
-//         alert.addButton(withTitle: "Cancel")
+        // 2. Check if the process is not in a zombie state (SZOMB = 5)
+        guard process_state != 5 else {
+          break
+        }    
 
-//         let response = alert.runModal()
+        is_parent_running = true
+        break
 
-//         if response == .alertFirstButtonReturn {
+    }
 
-//             if let url = URL(
-//                 string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-//             ) {
-//                 NSWorkspace.shared.open(url)
-//             }
-//         }
-//     }
+    guard is_parent_running == false else {
+        return
+    }
 
-//     return false
-// }
+    log("Parent pid [\(parent_pid)] is died")
+    exit(0)
+}

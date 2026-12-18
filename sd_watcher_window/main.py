@@ -18,7 +18,7 @@ from .exceptions import FatalError
 from .lib import get_current_window
 from .macos_permissions import background_ensure_permissions
 
-from sd_main.sd_desktop.process_supervisor import stop_all_children_if_parent_killed
+from sd_main.sd_desktop.process_supervisor import stop_all_children_if_parent_killed, is_process_running
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,7 @@ def main():
             )
 
             threading.Thread(target=stop_all_children_if_parent_killed, daemon=True).start()
+            _, parent_pid = is_process_running("sd-watcher-window")
 
             try:
                 p = subprocess.Popen(
@@ -103,6 +104,7 @@ def main():
                         bucket_id,
                         client.client_hostname,
                         client.client_name,
+                        str(parent_pid),
                     ]
                 )
                 # terminate swift process when this process dies
